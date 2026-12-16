@@ -113,6 +113,11 @@
   .pr-row--aviso { border-color: #f4c542; }
   .pr-row img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; flex: none; }
   .pr-aviso { font-size: 12px; color: #f4c542; margin-top: 4px; }
+  .print-overlay { position: fixed; inset: 0; background: rgba(5, 3, 14, 0.97); z-index: 80; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+  .print-box { width: 100%; max-width: 560px; margin: 0 auto; }
+  .print-img { display: block; width: 100%; height: auto; }
+  .print-msg { color: #cfc8ee; text-align: center; padding: 40vh 20px 0; }
+  .print-close { position: fixed; top: 14px; right: 14px; z-index: 81; width: 38px; height: 38px; border-radius: 50%; background: #2b2150; color: #fff; font-size: 24px; border: 1px solid #a855f7; cursor: pointer; }
   .filter-btn {
     flex: 0 0 auto; white-space: nowrap;
     background: transparent; border: 1px solid var(--c, var(--line)); color: var(--c, var(--muted));
@@ -537,6 +542,7 @@ const fbApp = initializeApp(firebaseConfig);
 const db = getFirestore(fbApp);
 const auth = getAuth(fbApp);
 const POKES_COLLECTION = "pokemons";
+const PRINTS_COLLECTION = "prints"; // print completo (tela inteira) de cada Pokémon, lido só quando alguém toca na foto
 const CLIENTES_COLLECTION = "clientes";
 const VENDAS_COLLECTION = "vendas";
 const RESERVAS_COLLECTION = "reservas";
@@ -783,6 +789,7 @@ async function fbUpdatePoke(id, fields) {
 }
 async function fbDeletePoke(id) {
   const r = await deleteDoc(doc(db, POKES_COLLECTION, id));
+  deleteDoc(doc(db, PRINTS_COLLECTION, id)).catch(() => {}); // sem print? tudo bem
   marcarCatalogoAlterado();
   return r;
 }
@@ -1313,6 +1320,36 @@ function openLightbox(src, alt) {
   document.body.appendChild(overlay);
 }
 
+/* ---------- print completo em tela cheia ---------- */
+const PRINTS_CACHE = new Map();
+async function fbLoadPrint(id) {
+  if (PRINTS_CACHE.has(id)) return PRINTS_CACHE.get(id);
+  const sv = await getDoc(doc(db, PRINTS_COLLECTION, id));
+  const img = sv.exists() ? sv.data().img : null;
+  if (img) PRINTS_CACHE.set(id, img);
+  return img;
+}
+function openPrintCompleto(p) {
+  const overlay = document.createElement("div");
+  overlay.className = "print-overlay";
+  overlay.innerHTML = `<button class="print-close" aria-label="Fechar">×</button><div class="print-box"><p class="print-msg">Carregando o print...</p></div>`;
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay || e.target.classList.contains("print-close") || e.target.classList.contains("print-box")) overlay.remove();
+  });
+  document.body.appendChild(overlay);
+  fbLoadPrint(p.id).then((img) => {
+    if (!img) throw new Error("sem print");
+    if (!overlay.isConnected) return;
+    const box = overlay.querySelector(".print-box");
+    box.innerHTML = `<img class="print-img" alt="${esc(p.nome)}" />`;
+    box.querySelector("img").src = img;
+  }).catch(() => {
+    if (!overlay.isConnected) return;
+    overlay.remove();
+    openLightbox(p.fotoOriginal || p.foto, p.nome); // sem o print completo: mostra a foto recortada
+  });
+}
+
 /* ---------- detalhe do Pokémon (só informação, sem compra) ---------- */
 function openDetalhe(p) {
   const overlay = document.createElement("div");
@@ -1325,6 +1362,7 @@ function openDetalhe(p) {
   modal.innerHTML = `
     <button class="modal-close" id="det-close">×</button>
     ${p.foto ? `<img id="det-foto" src="${p.foto}" alt="${esc(p.nome)}" style="width:100%; max-height:280px; object-fit:contain; border-radius:12px; background:var(--surface2); cursor:zoom-in;" />` : `<div style="font-size:48px; text-align:center;">✨</div>`}
+    ${p.foto && p.temPrint ? `<p class="muted" style="font-size:12px; text-align:center; margin-top:6px;">🔍 Toque na foto para ver o print completo</p>` : ""}
     <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-top:12px;">
       <h2 style="margin:0;">${esc(p.nome)}</h2>
       ${p.categoria ? `<span class="cat-tag" style="--c:${cor}">${esc(p.categoria)}</span>` : ""}
@@ -1337,7 +1375,7 @@ function openDetalhe(p) {
   document.body.appendChild(overlay);
   modal.querySelector("#det-close").addEventListener("click", () => overlay.remove());
   const foto = modal.querySelector("#det-foto");
-  if (foto) foto.addEventListener("click", () => openLightbox(p.fotoOriginal || p.foto, p.nome));
+  if (foto) foto.addEventListener("click", () => { if (p.temPrint) openPrintCompleto(p); else openLightbox(p.fotoOriginal || p.foto, p.nome); });
 }
 
 /* ---------- init ---------- */
@@ -1736,6 +1774,13 @@ async function prProcessar(file, ocr) {
   tc.width = tw; tc.height = th;
   tc.getContext("2d").drawImage(cv, 0, top, w, cropH, 0, 0, tw, th);
   const foto = tc.toDataURL("image/jpeg", 0.72);
+  // print inteiro (tela cheia) em tamanho menor; só é lido quando alguém toca na foto no site
+  const fw = 700, fh = Math.max(1, Math.round(h * fw / w));
+  const fc = document.createElement("canvas");
+  fc.width = fw; fc.height = fh;
+  fc.getContext("2d").drawImage(cv, 0, 0, w, h, 0, 0, fw, fh);
+  const fotoCheia = fc.toDataURL("image/jpeg", 0.68);
+  fc.width = fc.height = 0;
   let nomeRaw = "";
   if (ocr) {
     try {
@@ -1764,7 +1809,7 @@ async function prProcessar(file, ocr) {
   }
   if (img.close) img.close();
   cv.width = cv.height = 0;
-  return { foto, sexo, shiny, achou, nomeRaw };
+  return { foto, fotoCheia, sexo, shiny, achou, nomeRaw };
 }
 async function prCarregarOCR() {
   if (!window.Tesseract) {
@@ -3518,8 +3563,8 @@ function openAdminPanel() {
       const dict = await dictP;
       if (!dict && !avisoOcr) avisoOcr = "Sem a lista oficial de nomes (internet?): confira os nomes com atenção.";
       const proc = window.__lodtecPrintsProcessar || prProcessar;
-      const fotosNoCatalogo = new Set(POKES.map((p) => p.foto).filter(Boolean));
-      const idsNoCatalogo = new Set(POKES.map((p) => p.id));
+      const porFoto = new Map(POKES.filter((p) => p.foto).map((p) => [p.foto, p]));
+      const porId = new Map(POKES.map((p) => [p.id, p]));
       const vistos = new Set();
       for (let i = 0; i < files.length; i++) {
         if (parar) break;
@@ -3528,7 +3573,7 @@ function openAdminPanel() {
         let r = null;
         try { r = await proc(files[i], ocr); } catch (e) { console.error(e); }
         if (!r || !r.foto) { falhasArquivo++; continue; }
-        const it = { on: true, motivos: [], info: "", nome: "", sexo: r.sexo || "", foto: r.foto, id: "prt-" + prHash(r.foto) };
+        const it = { on: true, motivos: [], info: "", nome: "", sexo: r.sexo || "", foto: r.foto, fotoCheia: r.fotoCheia || "", anexar: "", id: "prt-" + prHash(r.foto) };
         const res = prResolverNome(r.nomeRaw, dict);
         it.nome = res.nome;
         if (r.achou === false) { it.motivos.push("Não parece um print do jogo"); it.on = false; }
@@ -3536,7 +3581,11 @@ function openAdminPanel() {
         if (!it.nome) it.motivos.push("Sem nome: escreva");
         else if (res.incerto) it.motivos.push("Nome incerto");
         if (!it.sexo) it.info = "Sem sexo no print";
-        if (fotosNoCatalogo.has(r.foto) || idsNoCatalogo.has(it.id)) { it.motivos.push("Já está no catálogo"); it.on = false; }
+        const jaTem = porFoto.get(r.foto) || porId.get(it.id);
+        if (jaTem && !vistos.has(r.foto) && !jaTem.temPrint && it.fotoCheia) {
+          it.anexar = jaTem.id; // já está no catálogo sem o print completo: só anexa o print
+          it.info = "Já está no catálogo: vai só anexar o print completo (nome, sexo e preço não mudam)";
+        } else if (jaTem) { it.motivos.push("Já está no catálogo"); it.on = false; }
         else if (vistos.has(r.foto)) { it.motivos.push("Repetido neste lote"); it.on = false; }
         vistos.add(r.foto);
         itens.push(it);
@@ -3657,12 +3706,19 @@ function openAdminPanel() {
       btn.disabled = true;
       const idsAtuais = new Set(POKES.map((p) => p.id));
       const base = Date.now();
-      let feitos = 0, pulados = 0;
+      let feitos = 0, pulados = 0, anexados = 0;
       const falhas = [];
       for (let i = 0; i < lista.length; i += 10) {
         await Promise.all(lista.slice(i, i + 10).map(async (x, j) => {
           try {
+            if (x.anexar) {
+              await setDoc(doc(db, PRINTS_COLLECTION, x.anexar), { img: x.fotoCheia });
+              await fbUpdatePoke(x.anexar, { temPrint: true });
+              anexados++;
+              return;
+            }
             if (idsAtuais.has(x.id)) { pulados++; return; }
+            if (x.fotoCheia) await setDoc(doc(db, PRINTS_COLLECTION, x.id), { img: x.fotoCheia });
             await setDoc(doc(db, POKES_COLLECTION, x.id), {
               nome: String(x.nome).trim(),
               sexo: x.sexo,
@@ -3673,6 +3729,7 @@ function openAdminPanel() {
               datas: [],
               catalogo: true,
               importado: true,
+              temPrint: !!x.fotoCheia,
               order: base + i + j,
             });
             marcarCatalogoAlterado();
@@ -3682,17 +3739,19 @@ function openAdminPanel() {
             falhas.push(x.nome);
           }
         }));
-        btn.textContent = `Importando... ${feitos}/${lista.length}`;
+        btn.textContent = `Importando... ${feitos + anexados}/${lista.length}`;
       }
       await loadCatalog();
       renderAdmin();
-      telaFim(feitos, pulados, falhas, conta, preco);
+      itens = []; // libera a memória dos prints
+      telaFim(feitos, pulados, falhas, conta, preco, anexados);
     }
 
-    function telaFim(feitos, pulados, falhas, conta, preco) {
+    function telaFim(feitos, pulados, falhas, conta, preco, anexados) {
       wrap.innerHTML = `<div class="pr-card">
         <h2>Pronto!</h2>
-        <p>${feitos} Pokémon importado${feitos === 1 ? "" : "s"} na ${esc(conta)}, a ${esc(formatBRL(preco))} cada.</p>
+        ${feitos || !anexados ? `<p>${feitos} Pokémon importado${feitos === 1 ? "" : "s"} na ${esc(conta)}, a ${esc(formatBRL(preco))} cada.</p>` : ""}
+        ${anexados ? `<p>${anexados} print${anexados === 1 ? "" : "s"} completo${anexados === 1 ? "" : "s"} anexado${anexados === 1 ? "" : "s"} a Pokémon que já estavam no catálogo.</p>` : ""}
         ${pulados ? `<p class="muted">${pulados} já existiam e foram pulados.</p>` : ""}
         ${falhas.length ? `<p class="err">${falhas.length} deram erro: ${esc(falhas.slice(0, 10).join(", "))}${falhas.length > 10 ? "..." : ""}. Tente importar de novo.</p>` : ""}
         <p class="muted">Eles entram sem categoria. Escolha as categorias no Catálogo, em "Sem categoria".</p>
@@ -3701,7 +3760,7 @@ function openAdminPanel() {
       </div>`;
       document.getElementById("pr-mais-prints").addEventListener("click", () => telaEscolher());
       document.getElementById("pr-sair").addEventListener("click", fechar);
-      if (feitos > 0) showToast(`${feitos} Pokémon importado${feitos > 1 ? "s" : ""}!`);
+      if (feitos + anexados > 0) showToast(feitos ? `${feitos} Pokémon importado${feitos > 1 ? "s" : ""}!` : `${anexados} print${anexados > 1 ? "s" : ""} anexado${anexados > 1 ? "s" : ""}!`);
     }
 
     telaEscolher();
